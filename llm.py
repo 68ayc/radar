@@ -48,6 +48,7 @@ class LLM:
                         ],
                         "max_tokens": max_tokens,
                         "temperature": 0.3,
+                        **p.get("extra_body", {}),  # provider-specific options, e.g. turning off "thinking"
                     },
                 )
                 if resp.status_code in (408, 429) or resp.status_code >= 500:

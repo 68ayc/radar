@@ -17,6 +17,7 @@ llm:
       base_url: https://integrate.api.nvidia.com/v1
       api_key_env: NVIDIA_API_KEY
       model: nvidia/nemotron-3-ultra-550b-a55b
+      extra_body: {chat_template_kwargs: {enable_thinking: false}}   # quick answers; thinking can use up the token budget
     - name: gemini            # free tier from Google AI Studio (free prompts may be used for training)
       base_url: https://generativelanguage.googleapis.com/v1beta/openai/
       api_key_env: GEMINI_API_KEY
