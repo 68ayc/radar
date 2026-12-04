@@ -291,3 +291,44 @@ def test_setup_picks_sensible_models():
     assert setup.pick_model("openrouter", ["a/b"]) is None
     assert setup.pick_model("gemini", ["gemini-x-flash", "gemini-x-flash-lite", "text-embedding"]) == "gemini-x-flash-lite"
     assert setup.pick_model("nvidia", ["meta/llama", "nvidia/nemotron-3-ultra-550b-a55b"]) == "nvidia/nemotron-3-ultra-550b-a55b"
+
+
+def test_render_mode_run_pushes_to_vault_repo(tmp_path, monkeypatch):
+    """serve.py: one full pass, then output, config and state are pushed to the vault repo."""
+    import subprocess
+    import serve
+
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+    vault = tmp_path / "vault"
+    subprocess.run(["git", "clone", "-q", str(remote), str(vault)], check=True)
+    subprocess.run(["git", "-C", str(vault), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    subprocess.run(["git", "-C", str(vault), "push", "-q", "origin", "HEAD:main"], check=True)
+    monkeypatch.setattr(serve, "VAULT_DIR", vault)
+
+    new = {"hn:accounts receivable automation": [item(1, "Competitor launches WhatsApp invoice reminders")]}
+
+    def fake_radar(cfg, env):
+        cfg["projects"] = cfg["projects"][:1]
+        cfg["sources"] = []
+        cfg["auto_sources"] = {"hn_every": 60}
+        r = R.Radar(cfg, env, llm=FakeLLM(json.dumps([{"i": 0, "project": "My SaaS", "score": 9, "why": "x"}])),
+                    notifier=FakeNotifier(), client=object(), github=FakeGitHub())
+        r.store.set("primed:hn:accounts receivable automation", "1")   # pretend an earlier run primed it
+        r.store.set("last_ideas_ts", 0)
+        return r
+
+    monkeypatch.setattr(serve, "Radar", fake_radar)
+    S.run_source = lambda client, src, env: new.get(src.key, [])
+    serve.do_run()
+    assert serve.LAST_RUN["status"] == "ok", serve.LAST_RUN
+    assert serve.LAST_RUN["new_ideas"] == 2
+
+    files = subprocess.run(["git", "--git-dir", str(remote), "ls-tree", "-r", "--name-only", "main"],
+                           capture_output=True, text=True).stdout
+    assert "Radar/AGENTS.md" in files and "Radar/config.yaml" in files and "Radar/.state/radar.db" in files
+    assert "Radar/Projects/My SaaS/My SaaS ideas.md" in files
+
+    assert serve.authorized("key=abc", "abc") and not serve.authorized("key=abd", "abc")
+    assert not serve.authorized("", "")                          # no RUN_KEY set -> never runs
