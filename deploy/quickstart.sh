@@ -14,7 +14,7 @@ cd "$HOME/radar"
 python3 -m venv .venv
 .venv/bin/pip install -q -r requirements.txt
 
-# Interactive: connects Telegram, tests your AI keys, writes .env and config.yaml
+# Interactive: tests your free AI keys, sets your Obsidian vault, writes .env and config.yaml
 .venv/bin/python setup.py < /dev/tty
 
 # Installs Radar as a service that runs 24/7 and restarts on its own

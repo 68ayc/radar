@@ -27,6 +27,13 @@ CREATE TABLE IF NOT EXISTS kv (
     key   TEXT PRIMARY KEY,
     value TEXT
 );
+CREATE TABLE IF NOT EXISTS ideas (
+    id        TEXT PRIMARY KEY,   -- hash of project + normalised title, used to skip duplicates
+    project   TEXT,
+    title     TEXT,
+    created   REAL,
+    issue_url TEXT
+);
 """
 
 
@@ -95,6 +102,33 @@ class Store:
     def stats(self):
         rows = self.db.execute("SELECT status, COUNT(*) AS n FROM items GROUP BY status").fetchall()
         return {r["status"]: r["n"] for r in rows}
+
+    def recent_scored(self, project, since_ts, min_score, limit=20):
+        return self.db.execute(
+            "SELECT * FROM items WHERE status='scored' AND project=? AND first_seen>=? AND score>=? "
+            "ORDER BY score DESC, first_seen DESC LIMIT ?",
+            (project, since_ts, min_score, limit),
+        ).fetchall()
+
+    # ---- ideas -----------------------------------------------------------
+    def add_idea(self, idea_id, project, title):
+        """Record an idea. Returns True only if it's new (not a duplicate of an earlier one)."""
+        cur = self.db.execute(
+            "INSERT OR IGNORE INTO ideas(id, project, title, created) VALUES(?, ?, ?, ?)",
+            (idea_id, project, title, time.time()),
+        )
+        self.db.commit()
+        return cur.rowcount == 1
+
+    def recent_idea_titles(self, project, limit=40):
+        rows = self.db.execute(
+            "SELECT title FROM ideas WHERE project=? ORDER BY created DESC LIMIT ?", (project, limit)
+        ).fetchall()
+        return [r["title"] for r in rows]
+
+    def set_issue(self, idea_id, url):
+        self.db.execute("UPDATE ideas SET issue_url=? WHERE id=?", (url, idea_id))
+        self.db.commit()
 
     # ---- prices ----------------------------------------------------------
     def add_price(self, key, ts, value):
