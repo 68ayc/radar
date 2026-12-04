@@ -1,0 +1,14 @@
+# secrets and personal settings: never publish these
+.env
+config.yaml
+
+# runtime data
+*.db
+*.db-wal
+*.db-shm
+
+# python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
