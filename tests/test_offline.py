@@ -332,3 +332,25 @@ def test_render_mode_run_pushes_to_vault_repo(tmp_path, monkeypatch):
 
     assert serve.authorized("key=abc", "abc") and not serve.authorized("key=abd", "abc")
     assert not serve.authorized("", "")                          # no RUN_KEY set -> never runs
+
+
+def test_llm_sends_provider_extra_body(tmp_path):
+    from llm import LLM
+
+    sent = {}
+
+    class Resp:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"choices": [{"message": {"content": "<think>x</think>[1]"}}]}
+
+    cfg = yaml.safe_load((ROOT / "config.example.yaml").read_text())["llm"]
+    llm = LLM(cfg, Store(str(tmp_path / "l.db")), {"NVIDIA_API_KEY": "k"})
+    llm.client.post = lambda url, headers=None, json=None: (sent.update(json), Resp())[1]
+    assert llm.chat("s", "u") == "[1]"
+    assert sent["model"] == "nvidia/nemotron-3-ultra-550b-a55b"
+    assert sent["chat_template_kwargs"] == {"enable_thinking": False}
