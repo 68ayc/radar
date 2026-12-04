@@ -39,7 +39,7 @@ class LLM:
             try:
                 resp = self.client.post(
                     p["base_url"].rstrip("/") + "/chat/completions",
-                    headers={"Authorization": f"Bearer {p['key']}"},
+                    headers={"Authorization": f"Bearer {p['key']}", **p.get("headers", {})},
                     json={
                         "model": p["model"],
                         "messages": [

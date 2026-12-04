@@ -31,6 +31,7 @@ llm:
       api_key_env: OPENROUTER_API_KEY
       model: nvidia/nemotron-3-ultra-550b-a55b:free
       extra_body: {reasoning: {enabled: false}}   # quick answers, same as the nvidia entry
+      headers: {HTTP-Referer: "https://github.com/68ayc/radar", X-Title: Radar}   # optional, from OpenRouter's docs
 
 # Where agents read Radar's output. Radar writes only inside <vault>/Radar/.
 vault:
