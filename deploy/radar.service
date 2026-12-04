@@ -1,0 +1,16 @@
+[Unit]
+Description=Radar web-watching agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=radar
+WorkingDirectory=/opt/radar
+ExecStart=/opt/radar/.venv/bin/python /opt/radar/radar.py --config /opt/radar/config.yaml --env /opt/radar/.env
+Restart=always
+RestartSec=20
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
