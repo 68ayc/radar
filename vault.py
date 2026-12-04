@@ -1,23 +1,50 @@
-"""Writes Radar's output into an Obsidian vault so Obsidian becomes the UI.
+"""Writes Radar's output into an Obsidian vault, in a format AI coding agents can work from.
 
 Layout (inside your vault):
-    Radar/Radar Dashboard.md          home page: alerts, top finds per project, price moves
-    Radar/Projects/<Project>.md       hub note per project (only created if you don't have one)
-    Radar/Finds/<date>/<title>.md     one note per relevant find, linked to its project
-    Radar/Daily/Radar daily <date>.md the daily digest with ideas
-    Radar/Prices/Prices <date>.md     live price moves
+    Radar/AGENTS.md                              how agents should use everything below
+    Radar/Radar Dashboard.md                     overview: top finds and newest ideas per project
+    Radar/Projects/<P>/<P> briefing.md           what changed recently for project P (context to read first)
+    Radar/Projects/<P>/<P> ideas.md              task list of ideas; agents tick them off when done
+    Radar/Projects/<P>/<P> ideas.jsonl           the same ideas, one JSON object per line (machine-readable)
+    Radar/Finds/<date>/<title>.md                one note per relevant find, with its source link
+    Radar/Prices/Prices <date>.md                live price moves (if price sources are configured)
 
-Radar only writes inside the Radar/ folder. Your own notes are never edited.
+Radar only writes inside the Radar/ folder. It appends to ideas files and never rewrites
+existing lines, so ticks and notes added by agents are kept.
 """
 import datetime as dt
 import json
 import re
 import subprocess
-import time
 from pathlib import Path
 
-START, END = "<!-- radar:start -->", "<!-- radar:end -->"
 BAD_CHARS = r'[*"\\/<>:|?#^\[\]\n\r\t]'
+
+AGENTS_GUIDE = """# Radar: instructions for AI coding agents
+
+Radar watches the web for the projects below and turns what it finds into tasks.
+It writes only inside this `Radar/` folder.
+
+## Before you start work on a project
+1. Read `Projects/<Project>/<Project> briefing.md` - what changed recently (competitors,
+   new tools, APIs, libraries, problems people report). Use it as context.
+2. Open `Projects/<Project>/<Project> ideas.md` - a task list of improvements, each with
+   why (linked to its sources), how (suggested steps) and effort (S/M/L).
+
+## Working the ideas list
+- Pick an unchecked idea (`- [ ]`) that fits the current goal. Prefer S/M effort unless told otherwise.
+- When it's implemented, change `- [ ]` to `- [x]` and add ` - done <YYYY-MM-DD>: <one-line note>`
+  to the end of that line.
+- If an idea is wrong or not worth doing, change it to `- [-]` and add a one-line reason.
+- Never delete ideas or rewrite other lines; Radar appends new ideas at the bottom.
+- Each idea's sources are linked notes in `Finds/`; open them to check the details before building.
+
+## Machine-readable feed
+`Projects/<Project>/<Project> ideas.jsonl` has one JSON object per idea:
+`{"id", "project", "title", "why", "how", "effort", "sources", "created"}`.
+
+## Projects
+"""
 
 
 def safe_name(text, limit=70):
@@ -42,9 +69,11 @@ class Vault:
         self.git = bool(cfg.get("git_sync"))
         self.git_every = int(cfg.get("git_sync_every_seconds", 300))
         self.last_git = 0.0
-        for sub in ("Projects", "Finds", "Daily", "Prices"):
+        for sub in ("Projects", "Finds", "Prices"):
             (self.base / sub).mkdir(parents=True, exist_ok=True)
-        self.ensure_project_hubs()
+        for name in self.projects:
+            self.project_dir(name).mkdir(parents=True, exist_ok=True)
+        self.write_agents_guide()
 
     # ---- helpers -------------------------------------------------------------
     def local(self, ts):
@@ -53,49 +82,21 @@ class Vault:
     def note_name(self, row):
         return f"{safe_name(row['title'])} {row['id'][:6]}"
 
-    def project_link(self, project):
-        return f"[[{project}]]" if project else ""
+    def project_dir(self, project):
+        return self.base / "Projects" / safe_name(project)
 
-    def _existing_note(self, name):
-        """True if the vault already has a note called `name` outside Radar/."""
-        for p in self.root.rglob(f"{name}.md"):
-            if self.base not in p.parents:
-                return True
-        return False
+    def briefing_name(self, project):
+        return f"{safe_name(project)} briefing"
 
-    # ---- project hubs ----------------------------------------------------------
-    def ensure_project_hubs(self):
+    def ideas_name(self, project):
+        return f"{safe_name(project)} ideas"
+
+    def write_agents_guide(self):
+        lines = [AGENTS_GUIDE]
         for name, p in self.projects.items():
-            hub = self.base / "Projects" / f"{safe_name(name)}.md"
-            if hub.exists() or self._existing_note(name):
-                continue  # your own note wins; links to [[name]] will point at it
-            kws = ", ".join(p.get("keywords", []))
-            hub.write_text(
-                f"---\ntags: [radar-project]\n---\n# {name}\n\n{p.get('about', '')}\n\n"
-                f"Watching: {kws}\n\n{START}\n{END}\n",
-                encoding="utf-8",
-            )
-
-    def update_hubs(self, store):
-        since = time.time() - 7 * 86400
-        for name in self.projects:
-            hub = self.base / "Projects" / f"{safe_name(name)}.md"
-            if not hub.exists():
-                continue
-            text = hub.read_text(encoding="utf-8")
-            if START not in text or END not in text:
-                continue
-            rows = store.db.execute(
-                "SELECT * FROM items WHERE status='scored' AND project=? AND first_seen>=? "
-                "ORDER BY score DESC, first_seen DESC LIMIT 15",
-                (name, since),
-            ).fetchall()
-            lines = ["## Latest finds (7 days)"] + [
-                f"- [[{self.note_name(r)}|{r['title']}]] · {r['score']}/10" for r in rows
-            ] if rows else ["## Latest finds (7 days)", "- Nothing yet."]
-            new = text.split(START)[0] + START + "\n" + "\n".join(lines) + "\n" + END + text.split(END, 1)[1]
-            if new != text:
-                hub.write_text(new, encoding="utf-8")
+            lines.append(f"- **{name}**: {p.get('about', '')} "
+                         f"([[{self.briefing_name(name)}]], [[{self.ideas_name(name)}]])")
+        (self.base / "AGENTS.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     # ---- finds -------------------------------------------------------------------
     def write_find(self, row, project, score, why, instant_score):
@@ -106,10 +107,10 @@ class Vault:
         folder.mkdir(parents=True, exist_ok=True)
         tags = ["radar", "radar/" + safe_name(project).replace(" ", "-").lower()]
         if score >= instant_score:
-            tags.append("radar/alert")
+            tags.append("radar/high")
         body = (
             "---\n"
-            f"project: {yaml_str(self.project_link(project))}\n"
+            f"project: {yaml_str(project)}\n"
             f"score: {score}\n"
             f"source: {yaml_str(row['source'])}\n"
             f"url: {yaml_str(row['url'])}\n"
@@ -117,11 +118,62 @@ class Vault:
             f"tags: [{', '.join(tags)}]\n"
             "---\n"
             f"# {row['title']}\n\n"
-            f"Project: {self.project_link(project)} · **{score}/10**\n\n"
+            f"Project: [[{self.briefing_name(project)}|{project}]] · **{score}/10**\n\n"
             f"> {why or 'Keyword match'}\n\n"
             f"{row['summary']}\n\n[Open source]({row['url']})\n"
         )
         (folder / f"{self.note_name(row)}.md").write_text(body, encoding="utf-8")
+
+    # ---- briefing (context for agents) ---------------------------------------------
+    def write_briefing(self, project, rows, now):
+        if not self.enabled:
+            return
+        p = self.projects.get(project, {})
+        out = [
+            "---", "tags: [radar, radar/briefing]", f"project: {yaml_str(project)}",
+            f"updated: {self.local(now).strftime('%Y-%m-%dT%H:%M')}", "---",
+            f"# {project}: briefing", "",
+            f"{p.get('about', '')}", "",
+            f"What changed on the web in the last 7 days that matters to this project, highest first. "
+            f"Task list: [[{self.ideas_name(project)}]].", "",
+        ]
+        if rows:
+            for r in rows:
+                out.append(f"- **{r['score']}/10** [[{self.note_name(r)}|{r['title']}]]: {r['why'] or 'keyword match'}")
+        else:
+            out.append("- Nothing relevant found yet.")
+        path = self.project_dir(project) / f"{self.briefing_name(project)}.md"
+        path.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+    # ---- ideas (task list for agents) --------------------------------------------------
+    def add_ideas(self, project, ideas, now):
+        """ideas: list of dicts with id, title, why, how, effort, sources (note names). Appends only."""
+        if not self.enabled or not ideas:
+            return
+        folder = self.project_dir(project)
+        md = folder / f"{self.ideas_name(project)}.md"
+        if not md.exists():
+            md.write_text(
+                f"---\ntags: [radar, radar/ideas]\nproject: {yaml_str(project)}\n---\n"
+                f"# {project}: ideas\n\n"
+                f"Improvement ideas from Radar, newest at the bottom. Context: [[{self.briefing_name(project)}]]. "
+                f"Agents: follow [[AGENTS]] - tick `- [x]` when done, `- [-]` if rejected, never delete lines.\n\n",
+                encoding="utf-8",
+            )
+        day = self.local(now).date().isoformat()
+        with md.open("a", encoding="utf-8") as f:
+            for idea in ideas:
+                srcs = ", ".join(f"[[{s}]]" for s in idea.get("sources", [])) or "-"
+                f.write(f"- [ ] **{idea['title']}** ({idea.get('effort', '?')}) · added {day} · id `{idea['id']}`\n")
+                f.write(f"    - why: {idea.get('why', '')}\n")
+                for step in idea.get("how", []):
+                    f.write(f"    - how: {step}\n")
+                f.write(f"    - sources: {srcs}\n")
+                if idea.get("issue_url"):
+                    f.write(f"    - issue: {idea['issue_url']}\n")
+        with (folder / f"{self.ideas_name(project)}.jsonl").open("a", encoding="utf-8") as f:
+            for idea in ideas:
+                f.write(json.dumps({**idea, "project": project, "created": day}, ensure_ascii=False) + "\n")
 
     # ---- prices ------------------------------------------------------------------
     def log_price(self, text, now):
@@ -134,47 +186,21 @@ class Vault:
         with path.open("a", encoding="utf-8") as f:
             f.write(f"- {self.local(now):%H:%M} {text}\n")
 
-    # ---- daily digest --------------------------------------------------------------
-    def write_daily(self, now, total, sections):
-        """sections: list of (project, rows, ideas_text_or_None)"""
-        if not self.enabled:
-            return None
-        day = self.local(now).date().isoformat()
-        out = [f"---\ntags: [radar, radar/daily]\ndate: {day}\n---\n",
-               f"# Radar daily {day}\n", f"{total} relevant finds. Prices: [[Prices {day}]]\n"]
-        for project, rows, ideas in sections:
-            out.append(f"\n## {self.project_link(project)}\n")
-            out += [f"{i+1}. [[{self.note_name(r)}|{r['title']}]] · {r['score']}/10" for i, r in enumerate(rows)]
-            if ideas:
-                out.append("\n### Ideas\n" + ideas.strip())
-        if not sections:
-            out.append("\nNothing relevant in the last 24 hours.")
-        name = f"Radar daily {day}"
-        (self.base / "Daily" / f"{name}.md").write_text("\n".join(out) + "\n", encoding="utf-8")
-        return name
-
     # ---- dashboard -------------------------------------------------------------------
-    def update_dashboard(self, store, instant_score, digest_score, now):
+    def update_dashboard(self, store, digest_score, now):
         if not self.enabled:
             return
-        day = self.local(now).date().isoformat()
-        alerts = store.db.execute(
-            "SELECT * FROM items WHERE status='scored' AND score>=? AND first_seen>=? "
-            "ORDER BY first_seen DESC LIMIT 15", (instant_score, now - 2 * 86400)).fetchall()
         lines = ["---", "tags: [radar]", "---", "# Radar Dashboard", "",
-                 f"Updated {self.local(now):%a %d %b %H:%M} · Latest digest: [[Radar daily {day}]] · "
-                 f"Prices: [[Prices {day}]]", "", "## Alerts (last 48 h)"]
-        lines += [f"- [[{self.note_name(r)}|{r['title']}]] · {self.project_link(r['project'])} · {r['score']}/10"
-                  for r in alerts] or ["- None"]
+                 f"Updated {self.local(now):%a %d %b %H:%M}. Instructions for agents: [[AGENTS]]."]
         for name in self.projects:
-            rows = store.db.execute(
-                "SELECT * FROM items WHERE status='scored' AND project=? AND score>=? AND first_seen>=? "
-                "ORDER BY score DESC, first_seen DESC LIMIT 5",
-                (name, digest_score, now - 86400)).fetchall()
-            lines += ["", f"## {self.project_link(name)}"]
-            lines += [f"- [[{self.note_name(r)}|{r['title']}]] · {r['score']}/10" for r in rows] or ["- Nothing in 24 h"]
+            rows = store.recent_scored(name, now - 86400, digest_score, limit=5)
+            titles = store.recent_idea_titles(name, limit=3)
+            lines += ["", f"## {name}",
+                      f"[[{self.briefing_name(name)}|Briefing]] · [[{self.ideas_name(name)}|Ideas]]", ""]
+            lines += [f"- {r['score']}/10 [[{self.note_name(r)}|{r['title']}]]" for r in rows] or ["- No new finds in 24 h"]
+            if titles:
+                lines += ["", "Newest ideas:"] + [f"- {t}" for t in titles]
         (self.base / "Radar Dashboard.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-        self.update_hubs(store)
 
     # ---- sync to your devices --------------------------------------------------------
     def maybe_git_sync(self, now):
