@@ -287,6 +287,23 @@ class Radar:
             return Path(path).expanduser().read_text(errors="ignore")[:3000]
         return ""
 
+    # ---- one full pass (for scheduled hosts such as Render's free tier) ----------
+    def run_once(self, now=None, max_seconds=600):
+        """Fetch every source once, score what's new (within a time limit), then write ideas."""
+        now = now or time.time()
+        start = time.time()
+        for src in self.sources:
+            src.next_due = 0
+        self.fetch_due(now)
+        while self.store.count_pending() and time.time() - start < max_seconds:
+            before = self.store.count_pending()
+            self.score_batch(now)
+            if self.store.count_pending() >= before:
+                break  # AI unavailable this round; the rest waits for the next run
+        new_ideas = self.run_ideas(now)
+        return {"pending": self.store.count_pending(), "new_ideas": new_ideas,
+                "seconds": round(time.time() - start)}
+
     # ---- 4. optional phone commands --------------------------------------------
     def handle_commands(self, now):
         if not self.notify.enabled:
