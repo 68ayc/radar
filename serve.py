@@ -54,7 +54,8 @@ def prepare_vault(env):
         if res.returncode != 0:
             raise RuntimeError("could not clone the vault repo (check VAULT_REPO and GITHUB_TOKEN)")
     git("config", "user.name", "radar")
-    git("config", "user.email", "radar@users.noreply.github.com")
+    owner = (repo or "radar").split("/")[0]       # commits show as the vault owner, not a stranger's account
+    git("config", "user.email", f"{owner}@users.noreply.github.com")
     return VAULT_DIR
 
 
@@ -121,7 +122,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._reply(200, {"service": "radar", "endpoints": ["/run?key=...", "/status"]})
 
     def log_message(self, fmt, *args):
-        print("[http] " + fmt % args)
+        print("[http] " + (fmt % args).replace(self.path, urlparse(self.path).path))   # keep RUN_KEY out of logs
 
 
 def main():
