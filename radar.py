@@ -1,43 +1,51 @@
-"""Radar: a free, always-on agent that watches the web for your projects.
+"""Radar: a free, always-on research feed for your AI coding agents.
 
 Loop (every `tick_seconds`):
   1. Fetch whichever sources are due (each has its own interval).
-  2. New items are queued. Live prices are checked against alert thresholds.
-  3. Every `batch_every_seconds`, one LLM call scores the queue against your
-     projects. High scores -> instant phone alert. Medium -> saved for the digest.
-  4. Once a day, one LLM call per project turns the day's finds into ideas.
+  2. New items are queued. Live prices are checked against thresholds.
+  3. Every `batch_every_seconds`, one LLM call scores the queue against your projects.
+     Relevant finds become notes in your Obsidian vault.
+  4. Every `ideas_every_hours`, one LLM call per project turns new finds into concrete
+     tasks (what, why, how, effort) that agents read from the vault, and optionally
+     opens them as GitHub issues so cloud coding agents can pick them up.
 
 Run:  python radar.py --config config.yaml
 """
 import argparse
 import datetime as dt
+import hashlib
 import os
+import re
 import time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import httpx
 import yaml
 
 import sources as S
 from llm import LLM, parse_json_list
-from notify import Telegram
+from notify import make_notifier
 from store import Store
 from vault import Vault
 
 SCORE_SYSTEM = (
-    "You triage web items for a solo founder. For each item decide which ONE project it "
-    "matters to most (or none) and score 0-10: 10 = act on this today (competitor launch, "
-    "major news, a tool that changes how the project is built); 5 = worth reading this week; "
-    "0-2 = noise. Be strict: most items are noise. Reply with ONLY a JSON array like "
+    "You triage web items for a solo founder's software projects. For each item decide which ONE "
+    "project it matters to most (or none) and score 0-10: 10 = changes what should be built now "
+    "(competitor launch, new API or tool that replaces work, breaking change, clear user pain); "
+    "5 = useful context for the people and AI agents building it; 0-2 = noise. Be strict: most "
+    "items are noise. Reply with ONLY a JSON array like "
     '[{"i": 0, "project": "Name", "score": 7, "why": "one short sentence"}]. '
     'Use "project": "none" for irrelevant items.'
 )
 
 IDEAS_SYSTEM = (
-    "You are a sharp product advisor. Given a project and today's relevant finds from the web, "
-    "give up to 3 specific, actionable ideas to improve the project. Each idea must name the "
-    "item number(s) it comes from. No generic advice. If nothing is genuinely useful, reply "
-    "exactly: Nothing worth acting on today. Plain text, short bullets, no markdown headers."
+    "You turn web findings into concrete engineering tasks for AI coding agents working on one "
+    "project. Reply with ONLY a JSON array of at most 3 ideas, each: "
+    '{"title": "short imperative task title", "why": "one sentence naming the finding numbers it '
+    'comes from", "how": ["2-4 concrete implementation steps"], "effort": "S" or "M" or "L", '
+    '"sources": [finding numbers]}. Ideas must be specific to this project, grounded in the '
+    "findings, and not repeat the existing ideas listed. Reply [] if nothing is worth doing."
 )
 
 
@@ -52,15 +60,21 @@ def load_env(path):
     return env
 
 
+def idea_id(project, title):
+    norm = re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
+    return hashlib.sha1(f"{project}|{norm}".encode()).hexdigest()[:10]
+
+
 class Radar:
-    def __init__(self, cfg, env, store=None, llm=None, telegram=None, client=None):
+    def __init__(self, cfg, env, store=None, llm=None, notifier=None, client=None, github=None):
         self.cfg = cfg
         self.env = env
         self.tz = ZoneInfo(cfg.get("timezone", "UTC"))
         self.store = store or Store(cfg.get("database", "radar.db"))
         self.llm = llm or LLM(cfg.get("llm", {}), self.store, env)
-        self.tg = telegram or Telegram(env.get("TELEGRAM_BOT_TOKEN"), env.get("TELEGRAM_CHAT_ID"))
+        self.notify = notifier or make_notifier(env)
         self.client = client or S.make_client()
+        self.github = github or httpx.Client(timeout=30)
         self.sources = S.build_sources(cfg)
         self.projects = {p["name"]: p for p in cfg.get("projects", [])}
         self.alerts_cfg = cfg.get("alerts", {})
@@ -82,7 +96,7 @@ class Radar:
             try:
                 items = S.run_source(self.client, src, self.env)
                 primed = self.store.get(f"primed:{src.key}") == "1"
-                # First fetch of a source: remember what's already there, don't alert on old news.
+                # First fetch of a source: remember what's already there, don't treat old news as new.
                 status = "pending" if primed else "skipped"
                 new = sum(self.store.add_item(it, status) for it in items)
                 if not primed:
@@ -119,8 +133,9 @@ class Radar:
             if abs(move) >= threshold and now - last_alert >= window:
                 arrow = "up" if move > 0 else "down"
                 text = f"{key} {arrow} {move:+.2f}% in {int(window/60)} min: {value:,.4g}"
-                self.tg.send("PRICE " + text)
                 self.vault.log_price(text, now)
+                if self.notify.enabled:
+                    self.notify.send("PRICE " + text)
                 self.store.set(f"price_alert:{key}", now)
         return True
 
@@ -131,21 +146,21 @@ class Radar:
         if not rows:
             return
         if not self.llm.available():
-            self.keyword_fallback(rows)
+            self.keyword_fallback(rows, now)
             return
         projects_txt = "\n".join(f"- {n}: {p.get('about', '')}" for n, p in self.projects.items())
         items_txt = "\n".join(
             f"{i}. {r['title']} | {r['summary'][:250]} | {r['url']}" for i, r in enumerate(rows)
         )
         reply = self.llm.chat(SCORE_SYSTEM, f"PROJECTS:\n{projects_txt}\n\nITEMS:\n{items_txt}")
+        if reply is None:  # every provider failed this round; keep the queue for next time
+            return
         results = {}
         for entry in parse_json_list(reply):
             try:
                 results[int(entry["i"])] = entry
             except (KeyError, ValueError, TypeError):
                 continue
-        if reply is None:  # every provider failed this round; keep the queue for next time
-            return
         for i, row in enumerate(rows):
             r = results.get(i, {})
             project = r.get("project") if r.get("project") in self.projects else None
@@ -154,12 +169,12 @@ class Radar:
             self.store.mark(row["id"], "scored", project, score, why)
             if project and score >= self.digest_score:
                 self.vault.write_find(row, project, score, why, self.instant_score)
-            if project and score >= self.instant_score:
+            if project and score >= self.instant_score and self.notify.enabled:
                 self.instant_alert(now, project, score, row, why)
-        self.vault.update_dashboard(self.store, self.instant_score, self.digest_score, now)
+        self.vault.update_dashboard(self.store, self.digest_score, now)
 
-    def keyword_fallback(self, rows):
-        """No LLM budget left: match on keywords, save matches for the digest only."""
+    def keyword_fallback(self, rows, now):
+        """No LLM budget left: match on keywords and keep matches as medium-priority finds."""
         for row in rows:
             text = f"{row['title']} {row['summary']}".lower()
             match = next(
@@ -170,97 +185,136 @@ class Radar:
             self.store.mark(row["id"], "scored", match, self.digest_score if match else 0, "keyword match")
             if match:
                 self.vault.write_find(row, match, self.digest_score, "Keyword match", self.instant_score)
-        self.vault.update_dashboard(self.store, self.instant_score, self.digest_score, time.time())
+        self.vault.update_dashboard(self.store, self.digest_score, now)
 
     def instant_alert(self, now, project, score, row, why):
+        """Optional phone notification for top finds (only if ntfy or Telegram is configured)."""
         hour_key = f"instant:{int(now // 3600)}"
         if int(self.store.get(hour_key, 0)) >= int(self.alerts_cfg.get("max_instant_per_hour", 6)):
-            return  # anti-spam: the item still lands in the digest
+            return
         self.store.incr(hour_key)
-        self.tg.send(f"[{project}] {score}/10  {row['title']}\n{why}\n{row['url']}")
+        self.notify.send(f"[{project}] {score}/10  {row['title']}\n{why}\n{row['url']}")
 
-    # ---- 3. daily ideas digest ---------------------------------------------
-    def digest_due(self, now):
-        local = dt.datetime.fromtimestamp(now, self.tz)
-        hh, mm = map(int, str(self.cfg.get("digest_time", "08:00")).split(":"))
-        today = local.date().isoformat()
-        return (local.hour, local.minute) >= (hh, mm) and self.store.get("last_digest_date") != today
+    # ---- 3. ideas for AI agents ------------------------------------------------
+    def ideas_due(self, now):
+        every = float(self.cfg.get("ideas_every_hours", 6)) * 3600
+        return now - float(self.store.get("last_ideas_ts", 0)) >= every
 
-    def run_digest(self, now):
-        local = dt.datetime.fromtimestamp(now, self.tz)
-        since = float(self.store.get("last_digest_ts", now - 86400))
-        min_score = int(self.alerts_cfg.get("digest_score", 5))
-        rows = self.store.scored_since(since, min_score)
-        by_project = {}
-        for r in rows:
-            by_project.setdefault(r["project"], []).append(r)
-
-        parts = [f"RADAR DAILY  {local:%a %d %b}  ({len(rows)} relevant finds)"]
-        sections = []
+    def run_ideas(self, now):
+        """Turn finds since the last run into concrete tasks per project, for agents to pick up."""
+        since = float(self.store.get("last_ideas_ts", now - 86400))
+        total_new = 0
         for name, project in self.projects.items():
-            found = by_project.get(name, [])[:12]
-            if not found:
+            fresh = self.store.recent_scored(name, since, self.digest_score, limit=12)
+            week = self.store.recent_scored(name, now - 7 * 86400, self.digest_score, limit=20)
+            self.vault.write_briefing(name, week, now)
+            if not fresh or not self.llm.available():
                 continue
-            listing = "\n".join(f"{i+1}. {r['title']} ({r['score']}/10) {r['url']}" for i, r in enumerate(found))
+            existing = self.store.recent_idea_titles(name)
             notes = self.project_notes(project)
-            ideas = self.llm.chat(
+            reply = self.llm.chat(
                 IDEAS_SYSTEM,
                 f"PROJECT: {name}\nABOUT: {project.get('about', '')}\n"
                 + (f"CURRENT NOTES:\n{notes}\n" if notes else "")
-                + f"\nTODAY'S FINDS:\n" + "\n".join(
-                    f"{i+1}. {r['title']} | {r['why']} | {r['summary'][:200]}" for i, r in enumerate(found)
+                + ("EXISTING IDEAS (do not repeat):\n" + "\n".join(f"- {t}" for t in existing) + "\n" if existing else "")
+                + "\nFINDINGS:\n" + "\n".join(
+                    f"{i+1}. {r['title']} | {r['why']} | {r['summary'][:200]}" for i, r in enumerate(fresh)
                 ),
-                max_tokens=900,
+                max_tokens=1200,
             )
-            block = f"\n== {name} ==\n{listing}"
-            if ideas:
-                block += f"\n\nIdeas:\n{ideas}"
-            parts.append(block)
-            sections.append((name, found, ideas))
-        if len(parts) == 1:
-            parts.append("\nNothing relevant in the last 24 hours.")
-        note = self.vault.write_daily(now, len(rows), sections)
-        if note:
-            parts.append(f"\nIn Obsidian: Radar/Daily/{note}")
-        stats = self.store.stats()
-        parts.append(f"\n(LLM calls today: {self.llm.calls_today()} | queue: {stats.get('pending', 0)})")
-        self.tg.send("\n".join(parts))
-        self.store.set("last_digest_date", local.date().isoformat())
-        self.store.set("last_digest_ts", now)
+            new_ideas = []
+            for raw in parse_json_list(reply)[:3]:
+                title = str(raw.get("title", "")).strip()
+                if not title:
+                    continue
+                iid = idea_id(name, title)
+                if not self.store.add_idea(iid, name, title):
+                    continue  # duplicate of an earlier idea
+                nums = [n for n in raw.get("sources", []) if isinstance(n, int) and 1 <= n <= len(fresh)]
+                how = raw.get("how", [])
+                idea = {
+                    "id": iid,
+                    "title": title[:120],
+                    "why": str(raw.get("why", ""))[:400],
+                    "how": [str(s)[:300] for s in (how if isinstance(how, list) else [how])][:4],
+                    "effort": str(raw.get("effort", "M"))[:1].upper(),
+                    "sources": [self.vault.note_name(fresh[n - 1]) for n in nums] if self.vault.enabled else [],
+                    "source_urls": [fresh[n - 1]["url"] for n in nums],
+                }
+                url = self.open_issue(project, idea)
+                if url:
+                    idea["issue_url"] = url
+                    self.store.set_issue(iid, url)
+                new_ideas.append(idea)
+            self.vault.add_ideas(name, new_ideas, now)
+            total_new += len(new_ideas)
+        self.store.set("last_ideas_ts", now)
+        self.vault.update_dashboard(self.store, self.digest_score, now)
+        print(f"[ideas] {total_new} new ideas")
+        return total_new
+
+    def open_issue(self, project, idea):
+        """Optional: open the idea as a GitHub issue so cloud coding agents can pick it up."""
+        repo, token = project.get("github_repo"), self.env.get("GITHUB_TOKEN")
+        if not (repo and token):
+            return None
+        day_key = f"issues:{repo}:{dt.date.today().isoformat()}"
+        if int(self.store.get(day_key, 0)) >= int(self.cfg.get("max_issues_per_day", 3)):
+            return None
+        body = (
+            f"**Why:** {idea['why']}\n\n**How:**\n" + "\n".join(f"- {s}" for s in idea["how"])
+            + f"\n\n**Effort:** {idea['effort']}\n\n**Sources:**\n"
+            + "\n".join(f"- {u}" for u in idea["source_urls"])
+            + f"\n\n_Opened by Radar (idea `{idea['id']}`)._"
+        )
+        try:
+            resp = self.github.post(
+                f"https://api.github.com/repos/{repo}/issues",
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+                json={"title": idea["title"], "body": body, "labels": ["radar"]},
+            )
+            resp.raise_for_status()
+            self.store.incr(day_key)
+            return resp.json().get("html_url")
+        except Exception as exc:
+            print(f"[github] could not open issue on {repo}: {exc}")
+            return None
 
     def project_notes(self, project):
-        """Optional: read a project's notes file (e.g. from your Obsidian vault)."""
+        """Optional: read a project's own notes file (e.g. from your Obsidian vault)."""
         path = project.get("notes_file")
         if path and Path(path).expanduser().exists():
             return Path(path).expanduser().read_text(errors="ignore")[:3000]
         return ""
 
-    # ---- 4. phone commands ---------------------------------------------------
+    # ---- 4. optional phone commands --------------------------------------------
     def handle_commands(self, now):
-        offset = int(self.store.get("tg_offset", 0))
-        offset, cmds = self.tg.commands(offset)
-        self.store.set("tg_offset", offset)
+        if not self.notify.enabled:
+            return
+        offset, cmds = self.notify.commands(self.store.get("notify_offset", ""))
+        self.store.set("notify_offset", offset)
         for cmd in cmds:
             name = cmd.split()[0].split("@")[0].lower()
-            if name == "/digest":
-                self.run_digest(now)
+            if name == "/ideas":
+                n = self.run_ideas(now)
+                self.notify.send(f"Ideas run done: {n} new ideas written to the vault.")
             elif name == "/status":
                 st = self.store.stats()
-                due_soon = sum(1 for s in self.sources if s.failures)
-                self.tg.send(
+                failing = sum(1 for s in self.sources if s.failures)
+                self.notify.send(
                     f"Radar running{' (PAUSED)' if self.paused else ''}\n"
-                    f"Sources: {len(self.sources)} ({due_soon} backing off after errors)\n"
+                    f"Sources: {len(self.sources)} ({failing} backing off after errors)\n"
                     f"Items: {st}\nLLM calls today: {self.llm.calls_today()}"
                     f"/{self.llm.max_calls} via {[p['name'] for p in self.llm.providers] or 'none'}"
                 )
             elif name == "/pause":
                 self.paused = True
-                self.tg.send("Paused. Send /resume to start again.")
+                self.notify.send("Paused. Send /resume to start again.")
             elif name == "/resume":
                 self.paused = False
-                self.tg.send("Resumed.")
+                self.notify.send("Resumed.")
             else:
-                self.tg.send("Commands: /digest /status /pause /resume")
+                self.notify.send("Commands: /ideas /status /pause /resume")
 
     # ---- main loop -----------------------------------------------------------
     def tick(self, now=None):
@@ -273,17 +327,19 @@ class Radar:
         if now - self.last_batch >= batch_every and self.store.count_pending():
             self.score_batch(now)
             self.last_batch = now
-        if self.digest_due(now):
-            self.run_digest(now)
+        if self.ideas_due(now):
+            self.run_ideas(now)
         self.vault.maybe_git_sync(now)
         if int(now) % 86400 < int(self.cfg.get("tick_seconds", 15)):
             self.store.prune()
 
     def run_forever(self):
         tick = int(self.cfg.get("tick_seconds", 15))
-        print(f"[radar] {len(self.sources)} sources, LLM providers: "
-              f"{[p['name'] for p in self.llm.providers] or 'none (keyword mode)'}")
-        self.tg.send(f"Radar started: watching {len(self.sources)} sources. Send /status anytime.")
+        print(f"[radar] {len(self.sources)} sources, {len(self.projects)} projects, LLM providers: "
+              f"{[p['name'] for p in self.llm.providers] or 'none (keyword mode)'}, "
+              f"vault: {'on' if self.vault.enabled else 'off'}")
+        if self.notify.enabled:
+            self.notify.send(f"Radar started: watching {len(self.sources)} sources.")
         while True:
             start = time.time()
             try:
@@ -297,12 +353,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="config.yaml")
     ap.add_argument("--env", default=".env")
-    ap.add_argument("--digest-now", action="store_true", help="send a digest immediately and exit")
+    ap.add_argument("--ideas-now", action="store_true", help="run the ideas step immediately and exit")
     args = ap.parse_args()
     cfg = yaml.safe_load(Path(args.config).read_text())
     radar = Radar(cfg, load_env(args.env))
-    if args.digest_now:
-        radar.run_digest(time.time())
+    if args.ideas_now:
+        radar.run_ideas(time.time())
         return
     radar.run_forever()
 
