@@ -1,8 +1,9 @@
-# Radar config. Copy to config.yaml and edit.
+# Radar config. Copy to config.yaml and edit (or run: python setup.py).
 
 timezone: UTC                # e.g. Europe/London, America/New_York, Asia/Dubai
 tick_seconds: 15          # how often the loop wakes up
-digest_time: "08:00"      # daily ideas digest, local time
+ideas_every_hours: 6      # how often new finds are turned into tasks for your AI agents
+max_issues_per_day: 3     # per repo, only for projects with github_repo set
 database: radar.db
 
 llm:
@@ -29,7 +30,7 @@ llm:
       api_key_env: OPENROUTER_API_KEY
       model: COPY_A_FREE_MODEL_ID_ENDING_IN_:free
 
-# Obsidian as the UI. Radar writes only inside <vault>/Radar/. Remove this block to turn it off.
+# Where agents read Radar's output. Radar writes only inside <vault>/Radar/.
 vault:
   path: ~/Obsidian/MyVault        # your vault folder (on the server: the cloned vault repo)
   folder: Radar
@@ -37,9 +38,9 @@ vault:
   git_sync_every_seconds: 300
 
 alerts:
-  instant_score: 8         # 8-10 -> phone alert right away
-  digest_score: 5           # 5-7 -> saved for the daily digest
-  max_instant_per_hour: 6   # anti-spam cap
+  instant_score: 8          # 8-10 -> tagged #radar/high (and a phone push, only if you set one up)
+  digest_score: 5           # 5+ -> saved as a find and used for ideas
+  max_instant_per_hour: 6   # cap on optional phone pushes
 
 # Every keyword below is searched on Hacker News and Google News automatically.
 auto_sources:
@@ -50,7 +51,8 @@ projects:
   - name: My SaaS
     about: Example - a B2B tool that helps small businesses get paid faster.
     keywords: [accounts receivable automation, small business payments]
-    # notes_file: ~/Obsidian/MyVault/My SaaS.md   # optional: your own note, used for the daily ideas
+    # notes_file: ~/Obsidian/MyVault/My SaaS.md   # optional: your own note, used when generating ideas
+    # github_repo: you/my-saas                    # optional: also open ideas as GitHub issues (needs GITHUB_TOKEN)
 
   - name: My game
     about: Example - a Roblox game built with help from AI coding agents.

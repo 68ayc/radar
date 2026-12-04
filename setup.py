@@ -1,14 +1,13 @@
 """Interactive setup: python setup.py
 
-Asks for your Telegram bot token and free AI keys, finds your Telegram chat ID
-automatically, tests every key, picks a working model for each provider and
-writes .env and config.yaml for you. Keys are typed hidden and stored only in .env.
+Asks for your free AI keys, tests each one, picks a working model for each provider,
+sets your Obsidian vault and (optionally) GitHub repos for issues, and writes .env and
+config.yaml for you. Keys are typed hidden and stored only in .env.
 """
 import getpass
 import os
 import re
 import sys
-import time
 from pathlib import Path
 
 import httpx
@@ -76,45 +75,23 @@ def test_chat(base_url, key, model):
     return True
 
 
-def setup_telegram(env):
-    print("\n== 1. Telegram (phone alerts) ==")
-    print("In Telegram, message @BotFather, send /newbot, follow the steps and copy the token.")
-    token = ask("Bot token (hidden)", secret=True) or env.get("TELEGRAM_BOT_TOKEN", "")
+def setup_github(env, cfg):
+    print("\n== 3. GitHub issues (optional) ==")
+    print("Radar can also open its ideas as GitHub issues on a project's repo, so cloud coding agents")
+    print("(Kilo, Codex, Copilot) can pick them up as tasks. Skip this to keep ideas in Obsidian only.")
+    token = ask("Fine-grained GitHub token with Issues: read and write (hidden, Enter to skip)", secret=True)
     if not token:
-        print("Skipped. Alerts will print to the console instead.")
         return
-    api = f"https://api.telegram.org/bot{token}"
-    try:
-        me = httpx.get(f"{api}/getMe", timeout=20).json()
-        if not me.get("ok"):
-            print("That token didn't work. Run setup again to retry.")
-            return
-    except Exception as exc:
-        print(f"Couldn't reach Telegram: {exc}")
-        return
-    name = me["result"]["username"]
-    print(f"Found your bot @{name}. Now open it in Telegram and send it any message (e.g. hi).")
-    chat_id = None
-    for _ in range(40):  # wait up to ~2 minutes
-        updates = httpx.get(f"{api}/getUpdates", params={"timeout": 3}, timeout=20).json()
-        for u in updates.get("result", []):
-            chat = (u.get("message") or {}).get("chat")
-            if chat:
-                chat_id = chat["id"]
-        if chat_id:
-            break
-        print("  waiting for your message...")
-        time.sleep(1)
-    if not chat_id:
-        print("No message received. Run setup again when ready.")
-        return
-    httpx.post(f"{api}/sendMessage", json={"chat_id": chat_id, "text": "Radar is connected to this chat."}, timeout=20)
-    print(f"Connected. Test message sent (chat ID {chat_id}).")
-    env["TELEGRAM_BOT_TOKEN"], env["TELEGRAM_CHAT_ID"] = token, str(chat_id)
+    for p in cfg.get("projects", []):
+        repo = ask(f"  Repo for '{p['name']}' as owner/name (Enter to skip)", default=p.get("github_repo", ""))
+        if repo and re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+            p["github_repo"] = repo
+    env["GITHUB_TOKEN"] = token
+    print("  Saved. Up to max_issues_per_day issues per repo, labelled 'radar'.")
 
 
 def setup_llms(env, cfg):
-    print("\n== 2. Free AI keys (add at least one; press Enter to skip any) ==")
+    print("\n== 1. Free AI keys (add at least one; press Enter to skip any) ==")
     providers = {p["name"]: p for p in cfg["llm"]["providers"]}
     for name, (env_key, base, where) in PROVIDERS.items():
         key = ask(f"{name} key  ({where})  (hidden)", secret=True) or env.get(env_key, "")
@@ -140,7 +117,7 @@ def setup_llms(env, cfg):
 
 
 def setup_vault(cfg):
-    print("\n== 3. Obsidian (optional) ==")
+    print("\n== 2. Obsidian vault (where your AI agents read the ideas) ==")
     current = (cfg.get("vault") or {}).get("path", "")
     path = ask("Path to your Obsidian vault folder (Enter to skip)", default=current if "MyVault" not in current else "")
     if path and Path(path).expanduser().is_dir():
@@ -180,15 +157,16 @@ def main():
     cfg = yaml.safe_load(raw)
     env = read_env()
     print("Radar setup. Your keys are typed hidden and saved only to .env on this machine.")
-    setup_telegram(env)
     setup_llms(env, cfg)
     setup_vault(cfg)
+    setup_github(env, cfg)
     tz = ask("\nYour timezone (e.g. Asia/Dubai, Europe/London)", default=cfg.get("timezone", "UTC"))
     if re.fullmatch(r"[A-Za-z_]+(/[A-Za-z_]+)*", tz):
         cfg["timezone"] = tz
     write_env(env)
     CONFIG_PATH.write_text(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True))
     print("\nDone. Edit your projects in config.yaml, then start Radar with:  python radar.py")
+    print("To generate ideas straight away:  python radar.py --ideas-now")
 
 
 if __name__ == "__main__":
