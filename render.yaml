@@ -1,0 +1,26 @@
+# Render Blueprint: free web service that wakes on /run, does one full pass, then sleeps.
+# Schedule a request to https://<your-service>.onrender.com/run?key=<RUN_KEY> every few hours.
+services:
+  - type: web
+    name: radar
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python serve.py
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: RUN_KEY
+        generateValue: true
+      - key: VAULT_REPO
+        sync: false
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: NVIDIA_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
