@@ -1,6 +1,7 @@
-"""Offline end-to-end test: fake web, fake LLM, fake Telegram. Run: python -m pytest -q tests"""
+"""Offline end-to-end tests: fake web, fake LLM, fake notifier, fake GitHub. Run: python -m pytest -q tests"""
 import json
 import sys
+import time
 from pathlib import Path
 
 import yaml
@@ -10,29 +11,39 @@ sys.path.insert(0, str(ROOT))
 
 import radar as R  # noqa: E402
 import sources as S  # noqa: E402
-from notify import split_message  # noqa: E402
+from notify import Ntfy, make_notifier, split_message  # noqa: E402
 from store import Store  # noqa: E402
 
+IDEAS_REPLY = json.dumps([
+    {"title": "Add WhatsApp template fallback", "why": "Finding 1 shows a competitor doing it",
+     "how": ["Add a template table", "Send template when the 24h window has closed"], "effort": "M",
+     "sources": [1]},
+    {"title": "Show payment links in reminders", "why": "Finding 1", "how": "Add a Stripe link",
+     "effort": "s", "sources": [1, 99]},
+])
 
-class FakeTelegram:
-    def __init__(self):
+
+class FakeNotifier:
+    def __init__(self, enabled=False):
+        self.enabled = enabled
         self.sent, self.inbox = [], []
 
-    def send(self, text):
+    def send(self, text, title="Radar"):
         self.sent.append(text)
 
     def commands(self, offset):
         cmds, self.inbox = self.inbox, []
-        return offset + len(cmds), cmds
+        return offset, cmds
 
 
 class FakeLLM:
-    def __init__(self, reply_for_scoring, available=True):
-        self.reply = reply_for_scoring
+    def __init__(self, scoring_reply, ideas_reply=IDEAS_REPLY, available=True):
+        self.scoring_reply, self.ideas_reply = scoring_reply, ideas_reply
         self._available = available
         self.calls = 0
         self.max_calls = 150
         self.providers = [{"name": "fake"}]
+        self.last_user = ""
 
     def available(self):
         return self._available
@@ -42,12 +53,34 @@ class FakeLLM:
 
     def chat(self, system, user, max_tokens=1500):
         self.calls += 1
+        self.last_user = user
         if "triage" in system:
-            return "<think>hmm</think>```json\n" + self.reply + "\n```"
-        return "- Idea 1 based on item 1: add a WhatsApp follow-up template."
+            return "<think>hmm</think>```json\n" + self.scoring_reply + "\n```"
+        return self.ideas_reply
 
 
-def make_radar(tmp_path, llm, items_by_round, prices_by_round, vault=None):
+class FakeResponse:
+    def __init__(self, data):
+        self._data = data
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self._data
+
+
+class FakeGitHub:
+    def __init__(self):
+        self.posts = []
+
+    def post(self, url, headers=None, json=None):
+        self.posts.append((url, json))
+        return FakeResponse({"html_url": f"https://github.com/x/y/issues/{len(self.posts)}"})
+
+
+def make_radar(tmp_path, llm, items_by_round, prices_by_round, vault=None, notifier=None,
+               github=None, env=None, repo=None):
     cfg = yaml.safe_load((ROOT / "config.example.yaml").read_text())
     cfg["database"] = str(tmp_path / "t.db")
     cfg["vault"] = vault
@@ -58,11 +91,14 @@ def make_radar(tmp_path, llm, items_by_round, prices_by_round, vault=None):
         {"name": "Game bot", "about": "Agent that builds Roblox games.",
          "keywords": ["Roblox Studio"]},
     ]
+    if repo:
+        cfg["projects"][0]["github_repo"] = repo
     cfg["sources"] = [{"type": "price", "provider": "coingecko", "ids": ["bitcoin"],
                        "every": 60, "alert_move_pct": 3, "window_minutes": 60}]
     store = Store(cfg["database"])
-    tg = FakeTelegram()
-    radar = R.Radar(cfg, {}, store=store, llm=llm, telegram=tg, client=object())
+    notifier = notifier or FakeNotifier()
+    radar = R.Radar(cfg, env or {}, store=store, llm=llm, notifier=notifier, client=object(),
+                    github=github or FakeGitHub())
     state = {"round": 0}
 
     def fake_run_source(client, src, env):
@@ -77,7 +113,7 @@ def make_radar(tmp_path, llm, items_by_round, prices_by_round, vault=None):
     R.S.fetch_coingecko = fake_prices
     for s in radar.sources:
         s.next_due = 0
-    return radar, tg, state
+    return radar, notifier, state
 
 
 def item(i, title):
@@ -85,7 +121,14 @@ def item(i, title):
             "summary": "summary text", "published": ""}
 
 
-def test_full_cycle(tmp_path):
+SCORES = json.dumps([
+    {"i": 0, "project": "Invoice app", "score": 9, "why": "direct competitor"},
+    {"i": 1, "project": "Game bot", "score": 6, "why": "new API"},
+    {"i": 2, "project": "none", "score": 0, "why": ""},
+])
+
+
+def test_fetch_score_and_ideas_cycle(tmp_path):
     old = {"hn:invoice automation": [item(0, "old story")]}
     new = {"hn:invoice automation": [
         item(0, "old story"),
@@ -93,45 +136,33 @@ def test_full_cycle(tmp_path):
         item(2, "Roblox Studio adds AI assistant API"),
         item(3, "Celebrity gossip"),
     ]}
-    scores = json.dumps([
-        {"i": 0, "project": "Invoice app", "score": 9, "why": "direct competitor"},
-        {"i": 1, "project": "Game bot", "score": 6, "why": "new API"},
-        {"i": 2, "project": "none", "score": 0, "why": ""},
-    ])
-    llm = FakeLLM(scores)
-    radar, tg, state = make_radar(tmp_path, llm, [old, new], [{"bitcoin/usd": 100.0}, {"bitcoin/usd": 104.0}])
+    llm = FakeLLM(SCORES)
+    radar, notifier, state = make_radar(tmp_path, llm, [old, new], [{"bitcoin/usd": 100.0}, {"bitcoin/usd": 104.0}])
 
-    t0 = 1_800_000_000.0  # fixed timestamp
-    radar.fetch_due(t0)                       # round 0: primes sources, nothing pending
-    assert radar.store.count_pending() == 0
-    assert radar.store.stats().get("skipped") == 1
+    t0 = 1_800_000_000.0
+    radar.fetch_due(t0)                       # round 0 primes sources: nothing pending
+    assert radar.store.count_pending() == 0 and radar.store.stats().get("skipped") == 1
 
     state["round"] = 1
     for s in radar.sources:
         s.next_due = 0
-    radar.fetch_due(t0 + 3700)                # round 1: 3 new items, price +4% over 60 min
+    radar.fetch_due(t0 + 3700)                # round 1: 3 new items
     assert radar.store.count_pending() == 3
-    assert any(m.startswith("PRICE bitcoin/usd up +4.00%") for m in tg.sent), tg.sent
-
     radar.score_batch(t0 + 3700)
-    alerts = [m for m in tg.sent if m.startswith("[Invoice app] 9/10")]
-    assert len(alerts) == 1 and "https://ex.com/1" in alerts[0]
-    assert not any("Roblox" in m and "/10" in m and m.startswith("[") for m in tg.sent)  # 6/10 is digest-only
+    assert radar.store.count_pending() == 0
+    assert notifier.sent == []                # no phone notifier configured -> nothing sent
 
-    tg.sent.clear()
-    radar.store.set("last_digest_ts", 0)  # items are stamped with real time, so look back to the start
-    radar.run_digest(t0 + 4000)
-    digest = tg.sent[-1]
-    assert "== Invoice app ==" in digest and "== Game bot ==" in digest
-    assert "Celebrity gossip" not in digest
-    assert "Ideas:" in digest
-    assert radar.store.get("last_digest_date") is not None
-    assert not radar.digest_due(t0 + 4100)    # only once per day
+    radar.store.set("last_ideas_ts", 0)       # items carry real timestamps; look back to the start
+    assert radar.run_ideas(time.time()) == 4  # 2 ideas for each project that had findings
+    radar.store.set("last_ideas_ts", 0)
+    assert radar.run_ideas(time.time()) == 0  # the same ideas again are skipped as duplicates
+    assert "EXISTING IDEAS (do not repeat)" in llm.last_user   # the model is shown earlier ideas
+    assert not radar.ideas_due(time.time())
 
 
 def test_keyword_fallback_when_no_llm(tmp_path):
     llm = FakeLLM("[]", available=False)
-    radar, tg, state = make_radar(tmp_path, llm, [{}], [{}])
+    radar, _, _ = make_radar(tmp_path, llm, [{}], [{}])
     radar.store.add_item(item(10, "New accounts receivable automation startup"), "pending")
     radar.store.add_item(item(11, "Weather today"), "pending")
     radar.score_batch(1.0)
@@ -141,20 +172,9 @@ def test_keyword_fallback_when_no_llm(tmp_path):
     assert llm.calls == 0
 
 
-def test_status_command_and_split(tmp_path):
-    llm = FakeLLM("[]")
-    radar, tg, state = make_radar(tmp_path, llm, [{}], [{}])
-    tg.inbox = ["/status"]
-    radar.handle_commands(1.0)
-    assert tg.sent and tg.sent[-1].startswith("Radar running")
-    chunks = split_message("x" * 9000)
-    assert len(chunks) == 3 and all(len(c) <= 4001 for c in chunks)
-
-
-def test_obsidian_vault_output(tmp_path):
+def test_vault_output_for_agents(tmp_path):
     vault_dir = tmp_path / "vault"
     vault_dir.mkdir()
-    (vault_dir / "Invoice app.md").write_text("# My own Invoice app note\n")   # you already have your own note with this name
     new = {"hn:invoice automation": [
         item(1, "Competitor launches WhatsApp invoice reminders: big news?"),
         item(2, "Roblox Studio adds AI assistant API"),
@@ -163,33 +183,106 @@ def test_obsidian_vault_output(tmp_path):
         {"i": 0, "project": "Invoice app", "score": 9, "why": "direct competitor"},
         {"i": 1, "project": "Game bot", "score": 6, "why": "new API"},
     ])
-    radar, tg, state = make_radar(tmp_path, FakeLLM(scores), [new], [{"bitcoin/usd": 100.0}],
-                                  vault={"path": str(vault_dir), "folder": "Radar"})
+    radar, _, _ = make_radar(tmp_path, FakeLLM(scores), [new], [{}],
+                             vault={"path": str(vault_dir), "folder": "Radar"})
     for it in new["hn:invoice automation"]:
         radar.store.add_item(it, "pending")
     radar.score_batch(1.0)
-    radar.vault.log_price("bitcoin/usd up +4.00% in 60 min: 104", 1.0)
-    radar.store.set("last_digest_ts", 0)
-    radar.run_digest(1.0 * 0 + __import__("time").time())
+    radar.store.set("last_ideas_ts", 0)
+    radar.run_ideas(time.time())
 
     base = vault_dir / "Radar"
-    # your own note is untouched and not duplicated; a hub is created for the other project
-    assert (vault_dir / "Invoice app.md").read_text() == "# My own Invoice app note\n"
-    assert not (base / "Projects" / "Invoice app.md").exists()
-    hub = (base / "Projects" / "Game bot.md").read_text()
-    assert "Roblox Studio adds AI assistant API" in hub and "<!-- radar:start -->" in hub
+    guide = (base / "AGENTS.md").read_text()
+    assert "instructions for AI coding agents" in guide and "[[Invoice app ideas]]" in guide
+
     finds = list((base / "Finds").rglob("*.md"))
     assert len(finds) == 2
     find_note = next(f for f in finds if "Competitor" in f.name)
     assert ":" not in find_note.name and "?" not in find_note.name   # safe file name
-    text = find_note.read_text()
-    assert 'project: "[[Invoice app]]"' in text and "radar/alert" in text and "score: 9" in text
+    assert "radar/high" in find_note.read_text()
+
+    proj = base / "Projects" / "Invoice app"
+    briefing = (proj / "Invoice app briefing.md").read_text()
+    assert "9/10" in briefing and "Competitor launches" in briefing
+
+    ideas_md = proj / "Invoice app ideas.md"
+    text = ideas_md.read_text()
+    assert "- [ ] **Add WhatsApp template fallback** (M)" in text
+    assert "how: Send template when the 24h window has closed" in text
+    assert f"[[{find_note.stem}]]" in text                            # idea links to its source note
+    assert "(S)" in text                                               # effort normalised to upper case
+
+    # an agent ticks the first idea; the next run must keep that tick and only append
+    ideas_md.write_text(text.replace("- [ ] **Add WhatsApp", "- [x] **Add WhatsApp", 1))
+    radar.llm.ideas_reply = json.dumps([{"title": "Add dunning schedule presets", "why": "Finding 1",
+                                         "how": ["Add presets"], "effort": "S", "sources": [1]}])
+    radar.store.set("last_ideas_ts", 0)
+    radar.run_ideas(time.time())
+    text2 = ideas_md.read_text()
+    assert "- [x] **Add WhatsApp template fallback**" in text2 and "Add dunning schedule presets" in text2
+
+    feed = [json.loads(line) for line in (proj / "Invoice app ideas.jsonl").read_text().splitlines()]
+    assert len(feed) == 3 and feed[0]["project"] == "Invoice app" and feed[0]["how"]
+
     dash = (base / "Radar Dashboard.md").read_text()
-    assert "## Alerts" in dash and "Competitor launches" in dash
-    daily = list((base / "Daily").glob("*.md"))
-    assert daily and "### Ideas" in daily[0].read_text() and "[[" in daily[0].read_text()
-    assert list((base / "Prices").glob("*.md"))
-    assert "In Obsidian: Radar/Daily/" in tg.sent[-1]
+    assert "[[AGENTS]]" in dash and "Add dunning schedule presets" in dash
+
+
+def test_github_issues_optional_and_capped(tmp_path):
+    gh = FakeGitHub()
+    new = {"hn:invoice automation": [item(1, "Competitor launches WhatsApp invoice reminders")]}
+    scores = json.dumps([{"i": 0, "project": "Invoice app", "score": 9, "why": "direct competitor"}])
+    radar, _, _ = make_radar(tmp_path, FakeLLM(scores), [new], [{}], github=gh,
+                             env={"GITHUB_TOKEN": "t"}, repo="me/invoice-app")
+    radar.cfg["max_issues_per_day"] = 1
+    radar.store.add_item(new["hn:invoice automation"][0], "pending")
+    radar.score_batch(1.0)
+    radar.store.set("last_ideas_ts", 0)
+    radar.run_ideas(time.time())
+    assert len(gh.posts) == 1                                   # capped at 1 per day
+    url, payload = gh.posts[0]
+    assert url.endswith("/repos/me/invoice-app/issues") and payload["labels"] == ["radar"]
+    assert "https://ex.com/1" in payload["body"]
+
+    # no token -> no issues
+    gh2 = FakeGitHub()
+    (tmp_path / "b").mkdir()
+    radar2, _, _ = make_radar(tmp_path / "b", FakeLLM(scores), [new], [{}], github=gh2, repo="me/x")
+    radar2.store.add_item(new["hn:invoice automation"][0], "pending")
+    radar2.score_batch(1.0)
+    radar2.store.set("last_ideas_ts", 0)
+    radar2.run_ideas(time.time())
+    assert gh2.posts == []
+
+
+def test_notifier_is_optional(tmp_path):
+    assert make_notifier({}).enabled is False                       # default: no phone pushes
+    assert isinstance(make_notifier({"NTFY_TOPIC": "abc"}), Ntfy)
+    notifier = FakeNotifier(enabled=True)
+    radar, _, _ = make_radar(tmp_path, FakeLLM("[]"), [{}], [{}], notifier=notifier)
+    notifier.inbox = ["/status"]
+    radar.handle_commands(1.0)
+    assert notifier.sent and notifier.sent[-1].startswith("Radar running")
+    chunks = split_message("x" * 9000)
+    assert all(len(c) <= 3501 for c in chunks) and "".join(c.strip() for c in chunks) == "x" * 9000
+
+
+def test_ntfy_command_parsing():
+    n = Ntfy("topic")
+
+    class Resp:
+        text = "\n".join([
+            json.dumps({"event": "open"}),
+            json.dumps({"event": "message", "id": "a1", "message": "[Invoice app] 9/10 alert"}),
+            json.dumps({"event": "message", "id": "a2", "message": "/status"}),
+        ])
+
+        def raise_for_status(self):
+            pass
+
+    n.client.get = lambda url, params=None: Resp()
+    offset, cmds = n.commands("")
+    assert cmds == ["/status"] and offset == "a2"
 
 
 def test_setup_picks_sensible_models():
